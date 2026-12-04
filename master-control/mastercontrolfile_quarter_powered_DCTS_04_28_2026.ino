@@ -34,6 +34,7 @@
 // The board labels these C1 and C2, VERIFY which is step and which is direction
 #define Stepper_PWM 37  // Step pulses
 #define Stepper_DIR 35
+#define STEPPER_OCR1A 312  // Radial stage speed, see Timer 1 setup. Lower is faster.
 
 // Chainsaw Pin
 #define Chainsaw_EN 39  // HIGH = on
@@ -55,6 +56,19 @@ unsigned long lastReceivedTime = 0;
 const unsigned long connectionTimeout = 200;  // ms without a packet before the link counts as lost
 
 uint8_t Target_Weight = 30;  // Tension setpoint in lbs, set from the controller
+
+// Load cell calibration
+// QLLG-25 micro tie rod cell, 200 kg (441 lb) version, rated 1.0-1.5 mV/V (+/-10%),
+// on HX711 channel B at gain 32. Wiring: Red E+, Black E-, Green B+, White B-.
+// The HX711 is ratiometric, so: counts/lb = 2 * 32 * 2^23 * (mV/V / 1000) / capacity_lb
+//   = 536871 * mV/V / 441  ->  1.0 mV/V: ~1218, 1.25 mV/V: ~1522, 1.5 mV/V: ~1826
+// 1522 is the mid-range starting value. If the cell's tag or cal sheet gives an exact
+// mV/V, use 1218 * that value instead.
+// CONFIRM with a known weight before trusting the PID or the hard limit:
+//   new QUANTA_PER_LB = QUANTA_PER_LB * (displayed lbs / actual lbs)
+// Set LOADCELL_CAL_PRINT to 1 to print raw counts and lbs on Serial (115200) while calibrating.
+const float QUANTA_PER_LB = 1522.0f;  // Load cell counts per lb (was 10430, wrong for this cell)
+#define LOADCELL_CAL_PRINT 0
 
 // Ultrasonic sensor
 const unsigned long ULTRA_PERIOD_MS = 60;      // Time between pings, lets old echoes die out
@@ -83,8 +97,8 @@ uint8_t temp_OCR4B = 0;    // Same for OCR4B
 uint8_t temp_OCR5B = 0;    // Same for OCR5B
 
 // Old setpoint and deadband in load cell counts. Unused by the PID.
-long int TW_Adj = Target_Weight * (long)10430;
-long int PLMI_Adj = PLMI * (long)10430;
+long int TW_Adj = Target_Weight * (long)QUANTA_PER_LB;
+long int PLMI_Adj = PLMI * (long)QUANTA_PER_LB;
 
 // RF Variables
 
@@ -156,9 +170,9 @@ void loadCellDebug() {  // Prints load cell values, uncomment to use
   // Serial.print("\n\nTarget Weight: ");
   // Serial.println(TW_Adj);
   // Serial.print("\nWeight (lbs): ");
-  // Serial.println(reading / 10430.0);  // About 10430 counts per lb
+  // Serial.println(reading / QUANTA_PER_LB);
   // Serial.print("\nWeight (kg): ");
-  // Serial.println(reading / 22998.0);
+  // Serial.println(reading / (QUANTA_PER_LB * 2.20462f));
   //manDelay(2000000);
   //delay(100);
 }
@@ -251,14 +265,18 @@ void PWMTimerInit() {
 
   TIMSK5 |= (1 << OCIE5A) | (1 << OCIE5B);
 
-  // Timer 1, stepper, prescaler 1024. Its ISR toggles the step pin.
+  // Timer 1, stepper, prescaler 64. Its ISR toggles the step pin.
   TCCR1A = 0;
   TCCR1B = 0;
   TCCR1B |= (1 << WGM12);
-  TCCR1B |= (1 << CS12) | (1 << CS10);
+  TCCR1B |= (1 << CS11) | (1 << CS10);
 
-  // 16 MHz / 1024 / 201 = ~77.7 toggles/s, so ~39 steps/s. Lower is faster.
-  OCR1A = 200;
+  // Step rate = 16 MHz / 64 / (OCR1A + 1) / 2. Lower is faster.
+  // OCR1A = 312 -> ~400 steps/s. At 800 steps/rev (DM556T SW5-8) that is 0.5 rev/s = 2.5 mm/s.
+  // Other values at 800 steps/rev:
+  //   624 -> 1.25 mm/s,  155 -> 5 mm/s,  103 -> 7.5 mm/s,  77 -> 10 mm/s
+  // If it buzzes or skips on start, go back up. Was 200 at 1024 prescale (~39 steps/s).
+  OCR1A = STEPPER_OCR1A;
 
   TIMSK1 &= ~(1 << OCIE1A);  // Off until the stepper is told to move
   //TIMSK1 |= (1 << OCIE1A);
@@ -336,25 +354,27 @@ void manDelay(int del) {  // Busy-wait, unused
 // the size of the PID output sets the duty (OCR5B), its sign sets Winch_DIR.
 // Runs once per new load cell sample, using the real time between samples as dt.
 
-const float QUANTA_PER_LB = 10430.0f;         // Load cell counts per lb
-const uint8_t WINCH_DUTY_MIN = 12;            // Below this the winch stalls
-const uint8_t WINCH_DUTY_MAX = 30;            // Quarter power ceiling
-const float TENSION_DEADBAND_LBS = 2.0f;      // Within this many lbs of the setpoint, brake
+// QUANTA_PER_LB (load cell counts per lb) is defined near the top of the file.
+const uint8_t WINCH_DUTY_MIN = 40;            // Below this the winch stalls under load (was 12, only hummed)
+const uint8_t WINCH_DUTY_MAX = 100;           // PID ceiling, ~51% of OCR5A=194 (was 30). Manual allows 150
+const uint8_t WINCH_DUTY_MAX_OUT = 50;        // Ceiling when letting cable out. 100 hunted, 60 overshot ~10 lb once
+const float TENSION_DEADBAND_LBS = 5.0f;      // Within this many lbs of the setpoint, brake (was 2, hunted)
 const float TENSION_HARD_LIMIT_LBS = 185.0f;  // Never pull past this
-// Readings outside this window are rejected. PLACEHOLDERS, set from logged data on the rig.
-const long RAW_MIN_VALID = -50000L;
-const long RAW_MAX_VALID = 3000000L;
+// Readings outside this window are rejected (PID brakes). Defined in lbs so they
+// follow QUANTA_PER_LB instead of shifting every time the calibration changes.
+const long RAW_MIN_VALID = (long)(-5.0f * QUANTA_PER_LB);   // A little below zero for noise/drift
+const long RAW_MAX_VALID = (long)(450.0f * QUANTA_PER_LB);  // Just over the 200 kg (441 lb) cell rating
 
 // PID gains. Tune on the bench, ideally in WinchTensionPID_test first.
-float Kp = 1.5f;  // Duty per lb
+float Kp = 0.4f;  // Duty per lb
 float Ki = 0.0f;  // Duty per lb-second
-float Kd = 0.0f;  // Duty per lb/second
+float Kd = 0.2f;  // Duty per lb/second
 
 const float DERIV_ALPHA = 0.15f;          // Derivative smoothing, 0 to 1, lower is smoother
 const float INTEGRAL_CLAMP_DUTY = 30.0f;  // Largest duty the integral term can add
 
-// PID output from 0 to EFFORT_FULL_SCALE is spread across the whole 12-30 duty band.
-// At Kp = 1.5 the winch reaches full duty at about 20 lbs of error.
+// PID output from 0 to EFFORT_FULL_SCALE is spread across the whole 40-100 duty band.
+// At Kp = 0.4 the winch reaches full duty at about 75 lbs of error.
 const float EFFORT_FULL_SCALE = 30.0f;
 const float EFFORT_DEADZONE = 0.5f;  // Smaller outputs brake instead of creeping
 
@@ -408,7 +428,8 @@ void driveWinch(float effort) {  // Signed PID output -> direction and duty
 
   float frac = mag / EFFORT_FULL_SCALE;
   if (frac > 1.0f) frac = 1.0f;
-  OCR5B = (uint8_t)(WINCH_DUTY_MIN + frac * (WINCH_DUTY_MAX - WINCH_DUTY_MIN) + 0.5f);
+  uint8_t dutyMax = (effort > 0.0f) ? WINCH_DUTY_MAX : WINCH_DUTY_MAX_OUT;  // Gentler when paying out
+  OCR5B = (uint8_t)(WINCH_DUTY_MIN + frac * (dutyMax - WINCH_DUTY_MIN) + 0.5f);
 }
 
 void DCTS() {  // Tension PID, one step per new load cell sample (~10 Hz)
@@ -539,12 +560,14 @@ void manualTractControl(int speed, bool dir) {
 
 void manualRadialControl(bool on, bool dir) {
   if (on) {
-    TIMSK1 |= (1 << OCIE1A);
+    // Set DIR before starting pulses, the DM556T needs DIR settled 5 us ahead of a step
     if (dir) {
       digitalWrite(Stepper_DIR, HIGH);
     } else {
       digitalWrite(Stepper_DIR, LOW);
     }
+    delayMicroseconds(5);
+    TIMSK1 |= (1 << OCIE1A);
   } else {
     TIMSK1 &= ~(1 << OCIE1A);
   }
@@ -569,7 +592,7 @@ const bool RADIAL_DIR_TOWARD_TREE = true;
 // While moving, the error must shrink by RANGE_PROGRESS_CM every RANGE_PROGRESS_MS,
 // or the stage counts as stalled or at the end of its travel.
 // PLACEHOLDER, depends on how fast the stage moves.
-const unsigned long RANGE_PROGRESS_MS = 5000;
+const unsigned long RANGE_PROGRESS_MS = 10000;  // 1 cm per 10 s, stage runs 2.5 mm/s
 const uint8_t RANGE_PROGRESS_CM = 1;
 const uint8_t RANGE_WRONG_WAY_CM = 3;  // If the error grows this much while moving, it's going the wrong way
 
@@ -839,7 +862,7 @@ void buttonSel() {  // Act on the button the controller reported
     case '4':
       // Serial.println("4 Pressed.");
       // reading = (long)scale.get_value(1);
-      // ackArr[0] = reading / 10430.0;
+      // ackArr[0] = reading / QUANTA_PER_LB;
       break;
 
     case '5':  // Chainsaw on
@@ -963,8 +986,22 @@ void mainControl() {  // One pass: read radio and sensors, then drive everything
     if (DCTS_EN) {  // Only flag samples the PID will use, so it never acts on an old one
       newSample = true;
     }
-    ackArr[0] = reading / 10430.0;
-    //// Serial.println(ackArr[0]);
+    // Clamp before packing into one byte. Converting a negative or >255 float to
+    // uint8_t wraps (e.g. -1 lb showed as 255 and counted down). 255 = "255+ lbs".
+    float lbsForAck = (float)reading / QUANTA_PER_LB;
+    if (lbsForAck <= 0.0f) {
+      ackArr[0] = 0;
+    } else if (lbsForAck >= 255.0f) {
+      ackArr[0] = 255;
+    } else {
+      ackArr[0] = (uint8_t)(lbsForAck + 0.5f);
+    }
+#if LOADCELL_CAL_PRINT
+    Serial.print(F("raw: "));
+    Serial.print(reading);
+    Serial.print(F("  lbs: "));
+    Serial.println(lbsForAck, 1);
+#endif
   }
 
   // Separate from the load cell so the ping doesn't delay the tension PID
@@ -983,7 +1020,7 @@ void mainControl() {  // One pass: read radio and sensors, then drive everything
     // not be clamped first, or the clamped value never matches and resetPID() runs every pass.
     if (rxPkt.tensionSet >= 10 && rxPkt.tensionSet <= 175 && rxPkt.tensionSet != Target_Weight) {
       Target_Weight = rxPkt.tensionSet;
-      TW_Adj = Target_Weight * (long)10430;
+      TW_Adj = Target_Weight * (long)QUANTA_PER_LB;
       resetPID();
       // Serial.print("New tension set: ");
       // Serial.println(Target_Weight);
