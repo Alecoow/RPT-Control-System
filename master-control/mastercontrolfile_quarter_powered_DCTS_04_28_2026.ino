@@ -358,7 +358,8 @@ void manDelay(int del) {  // Busy-wait, unused
 const uint8_t WINCH_DUTY_MIN = 40;            // Below this the winch stalls under load (was 12, only hummed)
 const uint8_t WINCH_DUTY_MAX = 100;           // PID ceiling, ~51% of OCR5A=194 (was 30). Manual allows 150
 const uint8_t WINCH_DUTY_MAX_OUT = 50;        // Ceiling when letting cable out. 100 hunted, 60 overshot ~10 lb once
-const float TENSION_DEADBAND_LBS = 5.0f;      // Within this many lbs of the setpoint, brake (was 2, hunted)
+const float TENSION_DEADBAND_LBS = 5.0f;      // Above the setpoint, within this many lbs, brake (was 2, hunted)
+const float TENSION_DEADBAND_LOOSE_LBS = 3.0f;  // Below the setpoint the band is tighter, so tension loss is caught sooner
 const float TENSION_HARD_LIMIT_LBS = 185.0f;  // Never pull past this
 // Readings outside this window are rejected (PID brakes). Defined in lbs so they
 // follow QUANTA_PER_LB instead of shifting every time the calibration changes.
@@ -366,22 +367,62 @@ const long RAW_MIN_VALID = (long)(-5.0f * QUANTA_PER_LB);   // A little below ze
 const long RAW_MAX_VALID = (long)(450.0f * QUANTA_PER_LB);  // Just over the 200 kg (441 lb) cell rating
 
 // PID gains. Tune on the bench, ideally in WinchTensionPID_test first.
-float Kp = 0.4f;  // Duty per lb
-float Ki = 0.0f;  // Duty per lb-second
+float Kp = 0.25f;  // Duty per lb
+float Ki = 0.1f;  // Duty per lb-second
 float Kd = 0.2f;  // Duty per lb/second
+float Kp_loose = 1.0f;  // Duty per lb when too loose. Kp is used when too tight. Full pull at ~30 lb of loss
+
+// Tension-loss response. When the trunk narrows the cable goes slack faster than the
+// error alone reacts, so the PID also watches how fast the tension is falling and
+// pulls in early, even inside the deadband. It only ever pulls in, never pays out,
+// so it can't start a pay-out/pull-in hunt.
+const float LOSS_RATE_LBPS = 25.0f;  // Falling faster than this (lb/s) counts as slipping. PLACEHOLDER, above load cell noise
+const float KD_LOSS = 0.6f;          // Extra pull-in duty per lb/s of fall beyond LOSS_RATE_LBPS
+const unsigned long LOSS_LOCKOUT_MS = 600;  // No kick this soon after the winch paid out: that fall is the winch's own doing
+const float LOSS_ALPHA = 0.5f;       // Fall-rate smoothing, faster than DERIV_ALPHA so it reacts within ~2 samples
+
+// Slip guard. Once the tension has reached the setpoint, dropping below
+// SLIP_GUARD_FRAC of it means the grip is going: pull in at WINCH_DUTY_RECOVER.
+// Not armed on the first pull-up, so a normal start isn't slammed to full power.
+const float SLIP_GUARD_FRAC = 0.7f;
+const uint8_t WINCH_DUTY_RECOVER = 150;  // Same as the manual limit. TENSION_HARD_LIMIT_LBS still applies
+
+// Pay-out ramp. Near the setpoint, paying out stays at the gentle settings that tested
+// stable (Kp, WINCH_DUTY_MAX_OUT). Once the tension is more than OUT_RAMP_START_LBS
+// over, the pay-out duty is at least a straight ramp on how far over it is, up to
+// WINCH_DUTY_OUT_HIGH. No rate terms and no switching, so it fades out smoothly as
+// the tension comes back toward the setpoint. 135 lb setpoint: 150 -> 40, 160 -> 65, 170+ -> 90.
+const float OUT_RAMP_START_LBS = 15.0f;
+const float OUT_RAMP_DUTY_PER_LB = 2.5f;
+const uint8_t WINCH_DUTY_OUT_HIGH = 90;  // Also the hard-limit relief duty (was WINCH_DUTY_MIN = 40, too slow)
+
+// Soft approach. Pulling in within APPROACH_ZONE_LBS of the setpoint, the pull-in
+// ceiling tapers from WINCH_DUTY_MAX down to WINCH_DUTY_MIN at the edge of the band,
+// so the winch arrives slowly instead of coasting past. A real slip (lossKick) or the
+// slip guard skips the taper and pulls at full strength.
+// 135 lb setpoint: 110 -> 100, 120 -> 73, 125 -> 59, 130 -> 45.
+const float APPROACH_ZONE_LBS = 25.0f;
+const float KICK_FULL_LBS = 10.0f;  // A slip kick only skips the taper this far below the setpoint. Closer in, it overshot to 150 while climbing
+
+// The integral only builds up within I_ZONE_LBS of the setpoint. Before, Ki built up
+// over the whole tighten-up and was still pulling at full strength on arrival.
+const float I_ZONE_LBS = 10.0f;
 
 const float DERIV_ALPHA = 0.15f;          // Derivative smoothing, 0 to 1, lower is smoother
 const float INTEGRAL_CLAMP_DUTY = 30.0f;  // Largest duty the integral term can add
 
 // PID output from 0 to EFFORT_FULL_SCALE is spread across the whole 40-100 duty band.
-// At Kp = 0.4 the winch reaches full duty at about 75 lbs of error.
+// Pulling in (Kp_loose = 1.0) the winch reaches full duty at about 30 lbs of loss.
+// Paying out (Kp = 0.4) it reaches its 50 duty ceiling at about 75 lbs over.
 const float EFFORT_FULL_SCALE = 30.0f;
 const float EFFORT_DEADZONE = 0.5f;  // Smaller outputs brake instead of creeping
 
-// Over the hard limit the winch slowly lets cable out so the tension can come back
-// down. It only does this for OVERTENSION_RELIEF_MS, in case Winch_DIR is reversed
-// and it is actually tightening.
+// Over the hard limit the winch lets cable out at WINCH_DUTY_OUT_HIGH. If the tension
+// hasn't dropped by OVERTENSION_MIN_DROP_LBS within OVERTENSION_RELIEF_MS, Winch_DIR may
+// be reversed and it is actually tightening, so it stops and latches off. (It used to
+// latch after 1.5 s even while relief was working, then sat at over-tension.)
 const unsigned long OVERTENSION_RELIEF_MS = 1500;
+const float OVERTENSION_MIN_DROP_LBS = 5.0f;
 
 // PID state
 float measured_lbs = 0.0f;           // Tension in lbs
@@ -389,31 +430,41 @@ bool sensorValid = false;            // False when the last reading was rejected
 float integral = 0.0f;               // Accumulated error, lb-seconds
 float prevError = 0.0f;              // Last error, for the derivative
 float derivFiltered = 0.0f;          // Smoothed derivative
+float prevMeasured = 0.0f;           // Last valid tension, for the fall rate
+bool havePrevMeasured = false;       // False until a valid sample follows a reset or bad reading
+float dropFiltered = 0.0f;           // Smoothed fall rate, lb/s, positive = tension falling
+unsigned long lastPayOutTime = 0;    // millis() the winch last paid out
+bool tensionReached = false;         // Set once the tension reaches the setpoint band, arms the slip guard
 bool newSample = false;              // Set by mainControl() on each new load cell reading
 unsigned long lastPIDTime = 0;       // millis() of the last PID step
 unsigned long overTensionStart = 0;  // millis() the hard limit was first hit, 0 when under it
 bool overTensionLatched = false;     // Relief timed out, winch held off until resetPID()
+float overTensionPeak = 0.0f;        // Highest tension seen during the current relief window
 
 void winchStop() {  // Duty 0, the Timer 5 ISRs then hold Winch_PWM low
   OCR5B = 0;
 }
 
-void winchRelieve() {  // Slowly let cable out
+void winchRelieve() {  // Let cable out
+  lastPayOutTime = millis();
   digitalWrite(Winch_DIR, HIGH);
-  OCR5B = WINCH_DUTY_MIN;
+  OCR5B = WINCH_DUTY_OUT_HIGH;
 }
 
 void resetPID() {  // Clear PID state, call whenever the PID starts or the setpoint changes
   integral = 0.0f;
   prevError = 0.0f;
   derivFiltered = 0.0f;
+  havePrevMeasured = false;
+  dropFiltered = 0.0f;
+  tensionReached = false;
   newSample = false;
   lastPIDTime = millis();
   overTensionStart = 0;
   overTensionLatched = false;
 }
 
-void driveWinch(float effort) {  // Signed PID output -> direction and duty
+void driveWinch(float effort, uint8_t pullMax) {  // Signed PID output -> direction and duty. pullMax caps pull-in duty
   float mag = (effort < 0.0f) ? -effort : effort;
   if (mag < EFFORT_DEADZONE) {
     winchStop();
@@ -424,12 +475,20 @@ void driveWinch(float effort) {  // Signed PID output -> direction and duty
     digitalWrite(Winch_DIR, LOW);   // Too loose
   } else {
     digitalWrite(Winch_DIR, HIGH);  // Too tight
+    lastPayOutTime = millis();
   }
 
   float frac = mag / EFFORT_FULL_SCALE;
   if (frac > 1.0f) frac = 1.0f;
-  uint8_t dutyMax = (effort > 0.0f) ? WINCH_DUTY_MAX : WINCH_DUTY_MAX_OUT;  // Gentler when paying out
-  OCR5B = (uint8_t)(WINCH_DUTY_MIN + frac * (dutyMax - WINCH_DUTY_MIN) + 0.5f);
+  uint8_t dutyMax = (effort > 0.0f) ? pullMax : WINCH_DUTY_MAX_OUT;  // Gentler when paying out
+  float duty = WINCH_DUTY_MIN + frac * (dutyMax - WINCH_DUTY_MIN);
+  if (effort < 0.0f) {  // Well over the setpoint, pay out at least as fast as the ramp
+    float overLbs = measured_lbs - (float)Target_Weight;
+    float ramp = WINCH_DUTY_MIN + (overLbs - OUT_RAMP_START_LBS) * OUT_RAMP_DUTY_PER_LB;
+    if (ramp > WINCH_DUTY_OUT_HIGH) ramp = WINCH_DUTY_OUT_HIGH;
+    if (ramp > duty) duty = ramp;
+  }
+  OCR5B = (uint8_t)(duty + 0.5f);
 }
 
 void DCTS() {  // Tension PID, one step per new load cell sample (~10 Hz)
@@ -447,8 +506,18 @@ void DCTS() {  // Tension PID, one step per new load cell sample (~10 Hz)
   if (!sensorValid) {  // Don't drive on a bad reading
     winchStop();
     integral = 0.0f;
+    havePrevMeasured = false;  // Don't compute a fall rate across the bad reading
+    dropFiltered = 0.0f;
     return;
   }
+
+  // How fast the tension is falling, from the measurement so a setpoint change can't fake it
+  if (havePrevMeasured) {
+    float rawDrop = (prevMeasured - measured_lbs) / dt;
+    dropFiltered = LOSS_ALPHA * rawDrop + (1.0f - LOSS_ALPHA) * dropFiltered;
+  }
+  prevMeasured = measured_lbs;
+  havePrevMeasured = true;
 
   if (measured_lbs >= TENSION_HARD_LIMIT_LBS) {  // Over tension, let cable out
     integral = 0.0f;
@@ -458,10 +527,18 @@ void DCTS() {  // Tension PID, one step per new load cell sample (~10 Hz)
     }
     if (overTensionStart == 0) {
       overTensionStart = now;
-    } else if (now - overTensionStart > OVERTENSION_RELIEF_MS) {
-      overTensionLatched = true;  // Relief isn't working, stay stopped until Button 2 then Button 1
-      winchStop();
-      return;
+      overTensionPeak = measured_lbs;
+    } else {
+      if (measured_lbs > overTensionPeak) overTensionPeak = measured_lbs;
+      if (now - overTensionStart > OVERTENSION_RELIEF_MS) {
+        if (overTensionPeak - measured_lbs < OVERTENSION_MIN_DROP_LBS) {
+          overTensionLatched = true;  // Relief isn't working, stay stopped until Button 2 then Button 1
+          winchStop();
+          return;
+        }
+        overTensionStart = now;  // It is coming down, give it another window
+        overTensionPeak = measured_lbs;
+      }
     }
     winchRelieve();
     return;
@@ -470,16 +547,40 @@ void DCTS() {  // Tension PID, one step per new load cell sample (~10 Hz)
 
   float error = (float)Target_Weight - measured_lbs;  // Positive means too loose
 
-  if (error >= -TENSION_DEADBAND_LBS && error <= TENSION_DEADBAND_LBS) {  // Close enough, brake
+  // Slip guard: well below the setpoint after having held it, pull in hard
+  if (tensionReached && measured_lbs < SLIP_GUARD_FRAC * (float)Target_Weight) {
+    integral = 0.0f;
+    prevError = error;
+    driveWinch(EFFORT_FULL_SCALE, WINCH_DUTY_RECOVER);
+    return;
+  }
+
+  // Extra pull-in while the tension is falling fast. Only below the setpoint: a fall from
+  // above is the tension coming back down, and pulling in then made it bounce 120-150
+  // while climbing. Also not right after the winch paid out, since that caused the fall.
+  float lossKick = 0.0f;
+  if (dropFiltered > LOSS_RATE_LBPS && error > 0.0f && now - lastPayOutTime > LOSS_LOCKOUT_MS) {
+    lossKick = KD_LOSS * (dropFiltered - LOSS_RATE_LBPS);
+  }
+
+  bool inBand = (error >= -TENSION_DEADBAND_LBS && error <= TENSION_DEADBAND_LOOSE_LBS);
+  if (inBand) {
+    tensionReached = true;
+  }
+  if (inBand && lossKick == 0.0f) {  // Close enough and not slipping, brake
     winchStop();
     prevError = error;  // So the derivative doesn't jump when we leave the deadband
     derivFiltered = 0.0f;
     return;
   }
 
-  float pTerm = Kp * error;
+  float pTerm = (error > 0.0f) ? Kp_loose * error : Kp * error;  // Harder when loose
 
-  integral += error * dt;
+  if (error < I_ZONE_LBS && error > -I_ZONE_LBS) {
+    integral += error * dt;
+  } else {
+    integral = 0.0f;  // Far off: P does the work, don't wind up
+  }
   float iContribution = Ki * integral;
   if (iContribution > INTEGRAL_CLAMP_DUTY) {  // Limit the integral's duty, then back the integral off to match
     iContribution = INTEGRAL_CLAMP_DUTY;
@@ -496,7 +597,17 @@ void DCTS() {  // Tension PID, one step per new load cell sample (~10 Hz)
 
   prevError = error;
 
-  driveWinch(pTerm + iContribution + dTerm);
+  float effort = pTerm + iContribution + dTerm + lossKick;
+  if (lossKick > 0.0f && effort < 0.0f) effort = 0.0f;  // Never pay out while the tension is falling fast
+
+  // Soft approach: taper the pull-in ceiling near the setpoint unless it's slipping
+  uint8_t pullMax = WINCH_DUTY_MAX;
+  if ((lossKick == 0.0f || error < KICK_FULL_LBS) && error > 0.0f && error < APPROACH_ZONE_LBS) {
+    float f = (error - TENSION_DEADBAND_LOOSE_LBS) / (APPROACH_ZONE_LBS - TENSION_DEADBAND_LOOSE_LBS);
+    if (f < 0.0f) f = 0.0f;
+    pullMax = (uint8_t)(WINCH_DUTY_MIN + f * (WINCH_DUTY_MAX - WINCH_DUTY_MIN) + 0.5f);
+  }
+  driveWinch(effort, pullMax);
 }
 
 void manualCircumControl(int speed, bool dir) { 
